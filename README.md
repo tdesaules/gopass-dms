@@ -48,7 +48,7 @@ Two ways to unlock (auto-detected at load):
 
 > Unlocking relies on the `age` backend. The GPG backend is not supported.
 > The builtin fallback uses gopass's `GOPASS_AGE_PASSWORD` environment variable;
-> pinentry-dms uses gopass's pinentry resolution (see below).
+> pinentry-dms uses gopass's GnuPG agent pinentry resolution (see below).
 
 ## pinentry-dms integration
 
@@ -58,32 +58,26 @@ mode and stops injecting `GOPASS_AGE_PASSWORD` (which would otherwise bypass it)
 
 1. The **`pinentryDms`** DMS plugin is enabled
    (`~/.config/DankMaterialShell/plugin_settings.json` → `"pinentryDms": { "enabled": true }`)
-2. A **pinentry directive** points at the `pinentry-dms` binary, in **either**:
-   - gopass's age config (`~/.config/gopass/config` → `[age]` section,
-     `pinentry = .../pinentry-dms`), **or**
-   - gpg-agent's config (`~/.gnupg/gpg-agent.conf` →
-     `pinentry-program .../pinentry-dms`)
+2. The effective **`pinentry-program`** directive in gpg-agent's config
+   (`~/.gnupg/gpg-agent.conf`) points at the `pinentry-dms` binary. Commented
+   directives are ignored, and if the option appears more than once the first
+   active value is used, matching gopass's pinentry resolver.
 
-   The gopass age agent honors the gpg-agent setting even when no `gpg-agent`
-   daemon is running.
+   gopass-age reads this setting even when no `gpg-agent` daemon is running. Its
+   `age.pinentry` config value is not used for pinentry resolution.
 
 To set it up:
 
 ```sh
 # 1. Install pinentry-dms + its pinentryDms DMS plugin (see its README)
 
-# 2. Point gopass at it — pick EITHER location:
-#    a) ~/.config/gopass/config
-[age]
-agent-enabled = true
-pinentry = /home/<you>/.local/share/mise/shims/pinentry-dms
-#    b) — or — ~/.gnupg/gpg-agent.conf
+# 2. Point gopass-age at it in ~/.gnupg/gpg-agent.conf
 pinentry-program /home/<you>/.local/share/mise/shims/pinentry-dms
 
 # 3. Reload; detection logs the result
 dms ipc call plugins reload gopassDms
 journalctl --user -u dms.service -f | grep GopassDms
-# → GopassDms: pinentry-dms detection plugin=true gopass=true => true
+# → GopassDms: pinentry-dms detection plugin=true gpgAgent=true => true
 ```
 
 In pinentry-dms mode the unlock is handled by gopass + the age agent, so the
@@ -202,8 +196,8 @@ gopass-dms/
    in memory and persisted via `pluginService.savePluginState` for instant display.
 2. `getItems(query)` filters the cache synchronously (multi-word, case-insensitive).
 3. At load the plugin detects whether `pinentry-dms` is wired up (the
-   `pinentryDms` DMS plugin enabled **and** gopass's `[age] pinentry` pointing at
-   the `pinentry-dms` binary).
+   `pinentryDms` DMS plugin enabled **and** the effective gpg-agent
+   `pinentry-program` pointing at the `pinentry-dms` binary).
 4. **Copy / edit** actions need decryption:
    - **pinentry-dms mode**: they run `gopass` with no `GOPASS_AGE_PASSWORD`, so
      gopass calls `pinentry-dms`, which pops a native DMS modal via IPC. The age

@@ -27,7 +27,7 @@ QtObject {
     property string _passphrase: ""
 
     // True when pinentry-dms is wired up end-to-end (the pinentryDms DMS plugin
-    // is enabled AND gopass's age pinentry points at the pinentry-dms binary).
+    // is enabled AND gpg-agent.conf points at the pinentry-dms binary).
     // When set, the plugin lets gopass drive pinentry-dms instead of capturing
     // the passphrase itself and injecting GOPASS_AGE_PASSWORD. Falls back to the
     // builtin flow otherwise.
@@ -76,10 +76,9 @@ QtObject {
     // Detects whether pinentry-dms is wired up end-to-end so the plugin can let
     // gopass drive it instead of injecting GOPASS_AGE_PASSWORD. Requires BOTH:
     //   C1 — the pinentryDms DMS plugin is enabled (plugin_settings.json)
-    //   C2 — a pinentry directive points at pinentry-dms: either gopass's
-    //        [age] pinentry (~/.config/gopass/config) or gpg-agent's
-    //        pinentry-program (~/.gnupg/gpg-agent.conf). The gopass age agent
-    //        reads the latter even without a running gpg-agent.
+    //   C2 — the effective pinentry-program in ~/.gnupg/gpg-agent.conf points
+    //        at pinentry-dms. gopass-age ignores its age.pinentry setting and
+    //        resolves pinentry through the GnuPG agent config instead.
     // Reading only C1 would risk a broken state (no env var but gopass not
     // actually configured for pinentry-dms).
     function _detectPinentryDms() {
@@ -106,11 +105,24 @@ QtObject {
             c1 = false
         }
 
-        var c2 = /pinentry(?:-program)?\s+=?\s*\S*pinentry-dms/i.test(gcText)
+        var pinentryProgram = ""
+        var lines = gcText.split(/\r?\n/)
+        for (var i = 0; i < lines.length; i++) {
+            var line = lines[i].trim()
+            if (line === "" || line.charAt(0) === "#")
+                continue
+
+            var match = line.match(/^pinentry-program\s+(\S+)/)
+            if (match) {
+                pinentryProgram = match[1]
+                break
+            }
+        }
+        var c2 = /(^|\/)pinentry-dms$/.test(pinentryProgram)
 
         _pinentryDmsAvailable = (c1 && c2)
         console.info("GopassDms: pinentry-dms detection plugin=" + c1
-                     + " gopass=" + c2 + " => " + _pinentryDmsAvailable)
+                     + " gpgAgent=" + c2 + " => " + _pinentryDmsAvailable)
     }
 
     property Component detectProcessComponent: Component {
@@ -119,7 +131,6 @@ QtObject {
                 "echo '<PS>'; " +
                 "cat \"$HOME/.config/DankMaterialShell/plugin_settings.json\" 2>/dev/null || true; " +
                 "echo '<GC>'; " +
-                "cat \"${GOPASS_CONFIG:-$HOME/.config/gopass/config}\" 2>/dev/null || true; " +
                 "cat \"$HOME/.gnupg/gpg-agent.conf\" 2>/dev/null || true"
             ]
             stdout: StdioCollector {
@@ -739,7 +750,7 @@ QtObject {
 
     function _showToast(message) {
         if (typeof ToastService !== "undefined")
-            ToastService.showInfo("GoPass DMS", message)
+            ToastService.showInfo(message)
         else
             console.log("GopassDms:", message)
     }

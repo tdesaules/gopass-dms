@@ -2,7 +2,7 @@
     "id": "gopassDms",
     "name": "GoPass DMS",
     "description": "Search, copy and edit gopass secrets (password, TOTP) from the DankMaterialShell launcher",
-    "version": "2.2.2",
+    "version": "2.2.3",
     "author": "tdesaules",
     "icon": "vpn_key",
     "type": "launcher",
@@ -16,7 +16,7 @@
         "settings_write",
         "process"
     ],
-    "requires": [
+    "dependencies": [
         "gopass"
     ],
     "requires_dms": ">=1.4.0"

@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.2.3] - 2026-09-12
+
+### Fixed
+
+- Pass toast text as the primary `ToastService.showInfo` message instead of
+  incorrectly using the plugin name as the message and the text as details.
+- Detect `pinentry-dms` only from the effective `pinentry-program` in
+  `~/.gnupg/gpg-agent.conf`. The ignored gopass `age.pinentry` setting,
+  commented or additional directives, and similarly named binaries no
+  longer produce false positives.
+- Replace the deprecated manifest `requires` field with `dependencies`, as
+  defined by the DMS 1.6 schema. DMS 1.4 compatibility is retained because its
+  manifest loader accepts and preserves additional metadata fields.
+
 ## [2.2.2] - 2026-07-30
 
 ### Fixed
