@@ -239,7 +239,71 @@ Item {
             compare(root._usernamePassphrase, "")
         }
 
-        function startCachedRetry() {
+        function test_cancel_escalation_requires_owned_stable_child_data() {
+            return [{tag: "owned stable PID", before: 4321, after: 4321, expected: [9]},
+                    {tag: "no signal method", before: 4321, after: 4321, noSignal: true},
+                    {tag: "PID unavailable", before: undefined, after: undefined},
+                    {tag: "PID available only after cancel", before: undefined, after: 4321},
+                    {tag: "changed PID", before: 4321, after: 4322},
+                    {tag: "zero PID", before: 0, after: 0},
+                    {tag: "init PID", before: 1, after: 1},
+                    {tag: "negative PID", before: -4321, after: -4321},
+                    {tag: "fractional PID", before: 4321.5, after: 4321.5},
+                    {tag: "string PID", before: "4321", after: "4321"}]
+        }
+        function test_cancel_escalation_requires_owned_stable_child(data) {
+            menu("Copy username")
+            var dialog = submit(usernameInput)
+            var old = lookup("user", usernameInput)
+            var attempts = []
+            old.processId = data.before
+            if (!data.noSignal)
+                old["signal"] = number => attempts.push(number)
+            old.deferStop = true
+            dialog.close()
+            verify(old.running && old.stopWatch.running)
+            compare(old.environment.GOPASS_AGE_PASSWORD, undefined)
+            old.processId = data.after
+            // Drive the real QML handler without waiting for wall-clock ticks.
+            for (var i = 0; i < 9; ++i) old.stopWatch.triggered()
+            compare(attempts, [])
+            for (var j = 0; j < 11; ++j) old.stopWatch.triggered()
+            compare(attempts, data.expected || [])
+            refuse("Copy password")
+            old.stopWithoutExit()
+            tryCompare(root, "_stoppingUsernameProcess", null, 750)
+            menu("Copy password")
+            verify(prompt().visible)
+        }
+
+        function test_stale_cancel_watch_cannot_signal_or_release_new_owner() {
+            menu("Copy username")
+            var dialog = submit(usernameInput)
+            var old = lookup("user", usernameInput)
+            var attempts = []
+            old.processId = 4321
+            old["signal"] = number => attempts.push(number)
+            old.deferStop = true
+            dialog.close()
+            old.complete(11, 0, absent)
+            // Before deferred destruction, model a stale timer with the old
+            // running flag still set, and a different stopping owner.
+            verify(old.running && !old.stopWatch.running)
+            menu("Copy username")
+            var nextDialog = submit(retryInput)
+            var next = lookup("user", retryInput)
+            next.deferStop = true
+            nextDialog.close()
+            old.stopWatch.polls = 9
+            old.stopWatch.triggered()
+            compare(attempts, [])
+            compare(root._stoppingUsernameProcess, next)
+            refuse("Copy password")
+            next.stopWithoutExit()
+            tryCompare(root, "_stoppingUsernameProcess", null, 750)
+        }
+
+        function startCachedRetry(waitForConsent) {
             menu("Copy username")
             lookup("user", usernameInput).complete(11, 0, absent)
             var launches = Probe.starts.length
@@ -249,7 +313,30 @@ Item {
             compare(ToastService.messages.length, notices)
             compare(prompt().errorText, retryMessage)
             compare(root._usernamePassphrase, usernameInput)
-            return submit(retryInput)
+            return waitForConsent ? prompt() : submit(retryInput)
+        }
+        function test_late_pinentry_waiting_manual_retry_requires_new_activation() {
+            menu("Copy username")
+            submit(usernameInput)
+            lookup("user", usernameInput).complete(11, 0, empty)
+            var stale = startCachedRetry(true)
+            var launches = Probe.starts.length
+            deliverPinentry()
+            compare(Probe.starts.length, launches + 1) // Only the inert detection process started.
+            compare(root._usernamePassphrase, "")
+            compare(root._usernameRequest, null)
+            verify(!stale.visible)
+            stale.submitted(retryInput)
+            stale.cancelled()
+            compare(Probe.starts.length, launches + 1)
+
+            menu("Copy username")
+            var next = lookup("user", undefined)
+            stale.submitted(retryInput)
+            stale.cancelled()
+            compare(Probe.starts.length, launches + 2)
+            compare(root._usernameRequest.process, next)
+            next.complete(0, 0)
         }
         function test_cached_failure_requires_fresh_manual_proof() {
             menu("Copy username")

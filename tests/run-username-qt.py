@@ -26,6 +26,8 @@ QtObject {
     property QtObject stderr
     property QtObject stdout
     property bool deferStop: false
+    property var processId: undefined
+    property var signal: undefined // Optional mock callback; never makes an OS call.
     signal exited(int exitCode, int exitStatus)
 
     // Setting running=false requests a stop; delivery of the terminal event is

@@ -22,9 +22,10 @@ function block(source, indent, opening) {
 const pinentryChanged = new Function('root', `with (root) { ${block(qml, '    ', 'on_PinentryDmsAvailableChanged: {')} }`);
 const finishUsername = new Function('proc', 'root', 'usernameProcess', 'exitCode', 'exitStatus', 'diagnostic',
     `with (proc) { ${block(usernameQml, '            ', 'function finish(')} }`);
-const requestUsernameStop = new Function('proc', `with (proc) { ${block(usernameQml, '            ', 'function requestUsernameStop(')} }`);
+const requestUsernameStop = new Function('usernameProcess',
+    `with (usernameProcess) { ${block(usernameQml, '            ', 'function requestUsernameStop(')} }`);
 const usernameStopped = new Function('proc', `with (proc) { ${block(usernameQml, '            ', 'onRunningChanged: {')} }`);
-const pollUsernameStop = new Function('usernameProcess', 'watch',
+const pollUsernameStop = new Function('usernameProcess', 'root', 'watch',
     `with (watch) { ${block(usernameQml, '                ', 'onTriggered: {')} }`);
 const submitAddPath = new Function('pathDlg', 'pathField',
     block(component('pathDialogComponent'), '                    ', 'onAccepted: {'));
@@ -74,7 +75,7 @@ function harness(pinentry = false) {
             let running = false;
             const proc = {
                 ...props, type, resultHandled: false, destroyed: 0, exited: signal(), runningChanged: signal(),
-                signalsSent: [],
+                signalsSent: [], processId: undefined, cancelledChildPid: undefined,
                 stopWatch: {
                     running: false, polls: 0,
                     start() { this.running = true; },
@@ -82,7 +83,7 @@ function harness(pinentry = false) {
                 },
                 signal(number) { this.signalsSent.push(number); },
                 requestUsernameStop() { requestUsernameStop(this); },
-                pollStop() { if (this.stopWatch.running) pollUsernameStop(this, this.stopWatch); },
+                pollStop() { if (this.stopWatch.running) pollUsernameStop(this, root, this.stopWatch); },
                 // QML clones JS objects used as initial properties. If a Process
                 // receives a request property, it is not the authoritative object.
                 ...(props.request ? { request: { ...props.request } } : {}),
@@ -249,7 +250,7 @@ for (const phase of ['waiting', 'user', 'username']) {
     });
 }
 
-test('username cache remains independent, survives ambiguous failure and purges on pinentry', () => {
+test('pinentry purges the isolated cache and retires a waiting manual retry without launching', () => {
     const h = harness();
     h.select('Copy password');
     h.root._passphraseDialog.submitted(legacyPhrase);
@@ -267,13 +268,29 @@ test('username cache remains independent, survives ambiguous failure and purges 
     assert.equal(h.last.environment.GOPASS_AGE_PASSWORD, usernamePhrase);
     h.last.respond({ code: 11, stderr: 'ambiguous error' });
     const stale = h.prompt;
+    const request = h.root._usernameRequest;
+    const launches = h.started.length;
     assert.equal(h.root._usernamePassphrase, usernamePhrase);
     h.root._finishDetection(detection);
     assert.equal(h.root._usernamePassphrase, '');
     assert.equal(h.root._passphrase, legacyPhrase);
+    assert.equal(h.root._usernameRequest, null);
+    assert.equal(request.candidate, '');
     assert.equal(stale.visible, false);
-    assert.equal(h.last.command.at(-1), 'user');
-    assert.equal(h.last.environment.GOPASS_AGE_PASSWORD, undefined);
+    assert.equal(stale.destroyed, true);
+    stale.submitted(usernamePhrase);
+    stale.cancelled();
+    assert.equal(h.started.length, launches);
+
+    h.select();
+    const next = h.last;
+    stale.submitted(usernamePhrase);
+    stale.cancelled();
+    assert.equal(h.started.length, launches + 1);
+    assert.equal(h.root._usernameRequest.process, next);
+    assert.equal(next.command.at(-1), 'user');
+    assert.equal(next.environment.GOPASS_AGE_PASSWORD, undefined);
+    next.respond({});
 });
 
 test('cached read failure offers only a manual retry, with fresh lookup proof required for replacement', () => {
@@ -451,23 +468,43 @@ for (const viaWatch of [false, true]) {
     });
 }
 
-for (const escalation of [true, false]) {
-    test(`${escalation ? 'with' : 'without'} process-owned escalation, a live cancelled writer keeps exclusion until exit`, () => {
+for (const [label, before, after, options = {}] of [
+    ['owned stable child', 4321, 4321, { expected: [9] }],
+    ['no signal API', 4321, 4321, { noSignal: true }],
+    ['stale timer without ownership', 4321, 4321, { detached: true }],
+    ['unavailable PID', undefined, undefined],
+    ['PID acquired after cancellation', undefined, 4321],
+    ['changed PID', 4321, 4322],
+    ['zero PID', 0, 0],
+    ['init PID', 1, 1],
+    ['negative PID', -4321, -4321],
+    ['fractional PID', 4321.5, 4321.5],
+    ['string PID', '4321', '4321'],
+    ['NaN PID', NaN, NaN],
+    ['out-of-range PID', 0x80000000, 0x80000000],
+]) {
+    test(`${label}: only a valid owned child can be escalated; a live writer stays busy`, () => {
         const h = harness();
         h.select();
         h.prompt.submitted(usernamePhrase);
         const old = h.last;
-        if (!escalation) delete old.signal;
+        old.processId = before;
+        if (options.noSignal) delete old.signal;
         h.prompt.cancelled();
+        old.processId = after;
+        if (options.detached) h.root._stoppingUsernameProcess = null;
         for (let i = 0; i < 9; i++) old.pollStop();
         assert.deepEqual(old.signalsSent, []);
         for (let i = 0; i < 11; i++) old.pollStop();
-        assert.deepEqual(old.signalsSent, escalation ? [9] : []);
+        assert.deepEqual(old.signalsSent, options.expected || []);
+        if (options.detached) h.root._stoppingUsernameProcess = old;
         h.select('Copy password');
         assert.equal(h.notices.at(-1), busy);
         assert.equal(h.root._passphraseDialog, null);
-        old.respond({ status: 1 });
+        old.stopWithoutSignal();
+        old.pollStop();
         assert.equal(old.stopWatch.running, false);
+        assert.equal(h.root._stoppingUsernameProcess, null);
         h.select('Copy password');
         assert.equal(h.root._passphraseDialog.visible, true);
     });

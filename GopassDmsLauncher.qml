@@ -80,8 +80,13 @@ QtObject {
             var request = _usernameRequest
             if (request) {
                 _useUsernamePinentry(request)
-                if (!request.process)
-                    _startUsernameAttempt(request, "user")
+                if (!request.process) {
+                    // A retry requires fresh consent, unlike a pending first lookup.
+                    if (request.awaitingRetry)
+                        _endUsernameRequest(request)
+                    else
+                        _startUsernameAttempt(request, "user")
+                }
             }
         }
     }
@@ -471,7 +476,7 @@ QtObject {
             return
         var request = { path: secretPath, binary: gopassBinary, process: null, prompt: null,
                         candidate: _usernamePassphrase, fromCache: _usernamePassphrase !== "",
-                        pinentry: false, lookupProven: false }
+                        pinentry: false, lookupProven: false, awaitingRetry: false }
         _usernameRequest = request
         if (_pinentryDmsAvailable || request.fromCache)
             _startUsernameAttempt(request, "user")
@@ -492,6 +497,7 @@ QtObject {
                 return
             if (!root._pinentryDmsAvailable)
                 request.candidate = value
+            request.awaitingRetry = false
             root._startUsernameAttempt(request, "user")
         })
         dialog.cancelled.connect(function() {
@@ -611,6 +617,7 @@ QtObject {
                 request.candidate = ""
                 request.fromCache = false
                 request.lookupProven = false
+                request.awaitingRetry = true
                 _openUsernamePrompt(request, "Could not read or decrypt the entry. Enter a passphrase to retry.")
                 return
             }
@@ -631,6 +638,7 @@ QtObject {
         Process {
             id: usernameProcess
             property bool resultHandled: false
+            property var cancelledChildPid
             stderr: StdioCollector { id: usernameStderr }
 
             property Timer stopWatch: Timer {
@@ -640,15 +648,20 @@ QtObject {
                 onTriggered: {
                     if (!usernameProcess.running) {
                         usernameProcess.finish(null, null, "")
-                    } else if (++polls === 10 && typeof usernameProcess["signal"] === "function") {
-                        // One escalation after a grace period, only through
-                        // this Process's own signal API if available (SIGKILL).
-                        usernameProcess["signal"](9)
+                    } else if (polls < 10 && ++polls === 10 && root._stoppingUsernameProcess === usernameProcess
+                               && typeof usernameProcess["signal"] === "function") {
+                        // A Process can report running before it has a child PID.
+                        // Never let SIGKILL reach a process group or a changed child.
+                        var pid = usernameProcess["processId"]
+                        if (Number.isInteger(pid) && pid > 1 && pid <= 0x7fffffff
+                                && pid === usernameProcess.cancelledChildPid)
+                            usernameProcess["signal"](9)
                     }
                 }
             }
 
             function requestUsernameStop() {
+                cancelledChildPid = usernameProcess["processId"]
                 environment = ({})
                 stopWatch.start()
                 running = false
