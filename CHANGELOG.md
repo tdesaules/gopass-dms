@@ -5,6 +5,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.3.0] - Unreleased
+
+### Added
+
+- The shared Add/Edit editor displays a left scrollbar dynamically on overflow,
+  with wheel and drag navigation, caret tracking and preserved wrapping. The
+  read-only View window is unchanged.
+
+### Changed
+
+- **Copy username** tries the exact native AKV `user` field first and falls back
+  to `username` only on confirmed absence. Recognized empty `user: ` stops with
+  an empty-field notice; bare `user:` is ignored by native lookup. If neither
+  field exists, a value-free notice is shown and the clipboard is unchanged.
+  Cancellation and errors are not absence; cancellation cannot undo a native
+  clipboard write already made. A quiet zero exit alone does not confirm a copy.
+- Builtin username and other actions use independent in-memory passphrase caches
+  without credential transfer. Existing non-username prompt behavior is
+  unchanged, but mixed first use may need separate prompts; direct `user`
+  success alone may prompt again, while a confirmed fallback can allow reuse.
+  Only positive active-request evidence promotes a username candidate. A failed
+  cached read offers a manual retry, not an automatic lookup; the username cache
+  is cleared on pinentry detection or unload.
+- Conflicting unlocks receive a busy notice, including while a cancelled native
+  child is still stopping. If the child remains active, the guard remains in
+  place. Pinentry mode has no plugin-managed username prompt, though native
+  pinentry may still prompt.
+
 ## [2.2.3] - 2026-09-12
 
 ### Fixed
