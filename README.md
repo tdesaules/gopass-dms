@@ -20,7 +20,7 @@ Two ways to unlock (auto-detected at load):
 - **Local cache** of secret paths for instant display, refreshed in the background
 - **Copy actions** (Enter or Tab menu):
   - Password (`gopass show -c`)
-  - Username / any body field (`gopass show -c <secret> <field>`)
+  - Username (`gopass show -c` with the exact `user` or `username` field)
   - TOTP code (`gopass totp -c`)
 - **Edit secret** — a native editor window loads the full content and saves it back
   (`gopass show -f` → `gopass insert -f`)
@@ -115,13 +115,22 @@ dms restart
   | Action | Description |
   |--------|-------------|
   | **Copy password** | `gopass show -c` |
-  | **Copy username** | Copies the `username` body field |
+  | **Copy username** | Tries the exact `user` field, then `username` if absent |
   | **Copy TOTP** | `gopass totp -c` (requires a `totp:` entry, see below) |
   | **View secret** | Opens a read-only window (digits highlighted) |
   | **Edit secret** | Opens a native editor window (digits highlighted) |
   | **Delete secret** | `gopass rm -f` (with confirmation) |
   | **Add new secret** | Path popup → editor → `gopass insert -f` |
   | **Sync vault** | `gopass sync` then reloads the cache |
+
+**Copy username** uses native gopass AKV lookup in both unlock modes. It tries
+`user` first and falls back to `username` only on confirmed absence. A recognized
+empty `user: ` (with a space after the colon) produces an empty-field notice,
+without copying or falling back; bare `user:` is ignored by native AKV lookup.
+If neither field exists, a value-free notice is shown and the clipboard is
+unchanged. Cancellation, read or decrypt errors, crashes and startup failures
+are not treated as absence. A quiet successful exit alone does not confirm a
+copy, and cancellation cannot undo a native clipboard write already made.
 
 ### Display format
 
@@ -139,9 +148,22 @@ How a secret is unlocked depends on what the plugin detected at load (see
 - **pinentry-dms mode**: copying/editing a locked secret pops the pinentry-dms
   modal. The age agent caches the unlock, so later calls are instant and persist
   across DMS restarts until the agent relocks.
-- **Builtin mode** (fallback): a native passphrase window appears on first use,
-  the passphrase is cached in memory for the session, and `pinentry` is never
-  invoked. A wrong passphrase shows an error and lets you retry.
+- **Builtin mode** (fallback): the username action and the other actions use
+  separate in-memory passphrase caches; credentials are not transferred between
+  them. Existing non-username prompt behavior is unchanged, but first use of
+  each domain may require a separate prompt. A quiet direct `user` success alone
+  does not validate the username cache, so a later copy may prompt again. A
+  confirmed lookup followed by a successful fallback can allow reuse. Only
+  positive evidence from an active username request can populate or replace its
+  cache. If a cached username read fails, a fresh prompt allows a manual retry;
+  no lookup is retried automatically. The username cache is cleared on pinentry
+  detection or plugin unload.
+
+Conflicting username and other unlock operations receive a busy notice rather
+than sharing a prompt. After cancellation the guard remains while the native
+child is still running; if it does not stop, further conflicting operations can
+remain blocked. In pinentry mode the plugin does not show its own username
+passphrase prompt, but gopass or the age agent may still invoke native pinentry.
 
 ### TOTP
 
@@ -202,7 +224,7 @@ gopass-dms/
    - **pinentry-dms mode**: they run `gopass` with no `GOPASS_AGE_PASSWORD`, so
      gopass calls `pinentry-dms`, which pops a native DMS modal via IPC. The age
      agent caches the unlock.
-   - **Builtin mode**: they inject the cached passphrase into a short-lived
+   - **Builtin mode**: they pass the relevant domain's passphrase to a
      `gopass` child process via `GOPASS_AGE_PASSWORD`, bypassing `pinentry`.
 5. The builtin passphrase dialog and the edit dialog are native DMS
    `FloatingWindow`s spawned by the plugin (`DankTextField` with
@@ -242,6 +264,22 @@ dms ipc call plugins list
 # Live logs
 journalctl --user -u dms.service -f
 ```
+
+### Synthetic username tests
+
+From the repository root, with Node.js, Python 3, Qt 6 Quick Controls and Qt
+Quick Test installed:
+
+```sh
+node --test tests/copy-username.test.cjs
+python3 tests/run-username-qt.py /path/to/qmltestrunner
+```
+
+The second command requires an actual Qt Quick Test runner; omit the path if
+`qmltestrunner` is on `PATH`. The offscreen Qt tests use real QML objects with
+inert DMS and process mocks; the Node tests also use doubles. They use no real
+vault or clipboard and do not qualify live DMS, gopass, native AKV parsing or
+pinentry behavior.
 
 ### Notes
 
