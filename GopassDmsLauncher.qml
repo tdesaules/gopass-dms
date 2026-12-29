@@ -26,6 +26,13 @@ QtObject {
     // GOPASS_AGE_PASSWORD into gopass show so pinentry is never invoked.
     property string _passphrase: ""
 
+    // Username has its own confirmed, session-only cache and never borrows the
+    // historical cache above. The root owns the request, including its prompt.
+    property string _usernamePassphrase: ""
+    property var _usernameRequest: null
+    property var _stoppingUsernameProcess: null
+    property int _legacyUnlocks: 0
+
     // True when pinentry-dms is wired up end-to-end (the pinentryDms DMS plugin
     // is enabled AND gpg-agent.conf points at the pinentry-dms binary).
     // When set, the plugin lets gopass drive pinentry-dms instead of capturing
@@ -59,6 +66,24 @@ QtObject {
 
         refreshSecrets()
         _detectPinentryDms()
+    }
+
+    Component.onDestruction: {
+        _usernamePassphrase = ""
+        if (_usernameRequest)
+            _usernameRequest.candidate = ""
+    }
+
+    on_PinentryDmsAvailableChanged: {
+        if (_pinentryDmsAvailable) {
+            _usernamePassphrase = ""
+            var request = _usernameRequest
+            if (request) {
+                _useUsernamePinentry(request)
+                if (!request.process)
+                    _startUsernameAttempt(request, "user")
+            }
+        }
     }
 
     onTriggerChanged: {
@@ -390,7 +415,7 @@ QtObject {
             actions.push({
                 icon: "person",
                 text: "Copy username",
-                action: function() { root._copyField(secretPath, "username") }
+                action: function() { root._copyUsername(secretPath) }
             })
             actions.push({
                 icon: "timer",
@@ -429,7 +454,210 @@ QtObject {
         return actions
     }
 
+    // --- Username copy (native AKV lookup, with a separate unlock domain) ---
+
+    function _refuseUnlockIfBusy(legacyBusy) {
+        if (!_usernameRequest && !_stoppingUsernameProcess && !legacyBusy)
+            return false
+        _showToast("Another gopass unlock is in progress")
+        return true
+    }
+
+    function _copyUsername(secretPath) {
+        if (!secretPath || _refuseUnlockIfBusy(_legacyUnlocks > 0 || (_passphraseDialog && _passphraseDialog.visible)))
+            return
+        var request = { path: secretPath, binary: gopassBinary, process: null, prompt: null,
+                        candidate: _usernamePassphrase, pinentry: false, lookupProven: false }
+        _usernameRequest = request
+        if (_pinentryDmsAvailable || request.candidate !== "") {
+            _startUsernameAttempt(request, "user")
+            return
+        }
+
+        var dialog = passphraseDialogComponent.createObject(root)
+        if (!dialog) {
+            _endUsernameRequest(request)
+            _showToast("Username copy failed: could not open the unlock prompt")
+            return
+        }
+        request.prompt = dialog
+        dialog.submitted.connect(function(value) {
+            if (root._usernameRequest !== request || request.prompt !== dialog || !dialog.visible || request.process)
+                return
+            if (!root._pinentryDmsAvailable)
+                request.candidate = value
+            root._startUsernameAttempt(request, "user")
+        })
+        dialog.cancelled.connect(function() {
+            if (request.prompt === dialog)
+                root._cancelUsername(request)
+        })
+        dialog.visibleChanged.connect(function() {
+            if (request.prompt === dialog && !dialog.visible)
+                root._cancelUsername(request)
+        })
+        dialog.promptText = "Decrypting username for: " + request.path
+        dialog.show()
+    }
+
+    function _dismissUsernamePrompt(request) {
+        var dialog = request.prompt
+        request.prompt = null
+        if (dialog) {
+            dialog.hide()
+            dialog.destroy()
+        }
+    }
+
+    function _endUsernameRequest(request) {
+        _usernameRequest = null
+        request.process = null
+        request.candidate = ""
+        _dismissUsernamePrompt(request)
+    }
+
+    function _cancelUsername(request) {
+        if (_usernameRequest !== request)
+            return
+        var proc = request.process
+        if (proc)
+            _stoppingUsernameProcess = proc // Hold off new unlocks until the child stops.
+        _endUsernameRequest(request)
+        if (proc) {
+            var wasRunning = proc.running
+            proc.running = false
+            if (!wasRunning)
+                proc.finish(null, null, "")
+        }
+        _showToast("Username copy cancelled")
+    }
+
+    function _useUsernamePinentry(request) {
+        request.pinentry = true
+        request.candidate = ""
+        request.lookupProven = false
+    }
+
+    function _startUsernameAttempt(request, field) {
+        if (_usernameRequest !== request || request.process)
+            return
+        if (_pinentryDmsAvailable)
+            _useUsernamePinentry(request)
+        // Never feed a built-in candidate to a child launched through pinentry.
+        var env = { "NO_COLOR": "true", "GOPASS_NO_NOTIFY": "true" }
+        if (request.pinentry)
+            _dismissUsernamePrompt(request)
+        else
+            env.GOPASS_AGE_PASSWORD = request.candidate
+        request.field = field
+        var proc = usernameProcessComponent.createObject(root, {
+            command: [request.binary, "show", "-c", "--", request.path, field],
+            environment: env
+        })
+        if (!proc) {
+            _endUsernameRequest(request)
+            _showToast("Username copy failed: could not start gopass")
+            return
+        }
+        request.process = proc
+        proc.running = true
+    }
+
+    function _finishUsernameAttempt(proc, exitCode, exitStatus, stderrText) {
+        if (_stoppingUsernameProcess === proc) {
+            _stoppingUsernameProcess = null
+            return
+        }
+        // QML clones JS objects in createObject() initial properties. Use the
+        // active Process QObject, not a second copy of the request, as identity.
+        var request = _usernameRequest
+        if (!request || request.process !== proc)
+            return
+        request.process = null
+
+        var message = "Username copy failed: could not read or decrypt the entry, or copy was cancelled"
+        var cacheUnlock = false
+        // Exit 11 also covers read/decrypt failures. Only whole known native
+        // diagnostics may control fallback or cache promotion. Never echo stderr.
+        var diagnostic = stderrText.replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "")
+        if (exitStatus === null) {
+            message = "Username copy failed: could not start gopass"
+        } else if (exitStatus === 0 && exitCode === 11) { // QProcess::NormalExit
+            var absent = "key not found in entry"
+            var empty = "empty secret. see https://go.gopass.pw/faq#empty-secret"
+            var safeWarning = "⚠ show.safecontent=true. Use "
+            var warningSuffix = " to display password, if any"
+            if (diagnostic === absent || diagnostic === "Error: " + absent) {
+                if (request.field === "user") {
+                    request.lookupProven = !request.pinentry
+                    _startUsernameAttempt(request, "username")
+                    return
+                }
+                cacheUnlock = true
+                message = "No username found: neither user nor username is present"
+            } else if (diagnostic === empty || diagnostic === "Error: " + empty
+                    || diagnostic === safeWarning + "-f" + warningSuffix + "\n\nError: " + empty
+                    || diagnostic === safeWarning + "-u" + warningSuffix + "\n" + empty) {
+                cacheUnlock = true
+                message = "Username not copied: the " + request.field + " field is empty"
+            }
+        } else if (exitStatus === 0 && exitCode === 0) {
+            // Quiet zero alone proves neither decryption nor a clipboard write.
+            cacheUnlock = diagnostic === "" && request.lookupProven
+            message = diagnostic === "" ? "" : "Username copy could not be confirmed"
+        }
+
+        if (cacheUnlock && !request.pinentry && !_pinentryDmsAvailable && request.candidate !== "")
+            _usernamePassphrase = request.candidate
+        _endUsernameRequest(request)
+        if (message !== "")
+            _showToast(message)
+    }
+
+    property Component usernameProcessComponent: Component {
+        Process {
+            id: usernameProcess
+            property bool resultHandled: false
+            stderr: StdioCollector { id: usernameStderr }
+
+            function finish(exitCode, exitStatus, diagnostic) {
+                if (resultHandled)
+                    return
+                resultHandled = true
+                environment = ({})
+                root._finishUsernameAttempt(usernameProcess, exitCode, exitStatus, diagnostic)
+                destroy()
+            }
+
+            onExited: (exitCode, exitStatus) => finish(exitCode, exitStatus, usernameStderr.text)
+            // Quickshell emits runningChanged, but not exited, on FailedToStart.
+            onRunningChanged: {
+                if (!running)
+                    finish(null, null, "")
+            }
+        }
+    }
+
     // --- Passphrase-aware decryption (bypasses pinentry via GOPASS_AGE_PASSWORD) ---
+
+    function _startLegacyUnlock(proc) {
+        if (!proc)
+            return
+        _legacyUnlocks++ // Count starting processes as well as running ones.
+        var tracked = true
+        function release() {
+            if (tracked) {
+                tracked = false
+                root._legacyUnlocks--
+            }
+        }
+        proc.exited.connect(release)
+        proc.runningChanged.connect(function() {
+            if (!proc.running)
+                release()
+        })
+        proc.running = true
+    }
 
     function _copySecret(secretPath) {
         _requestSecret(secretPath, "", "password")
@@ -444,6 +672,8 @@ QtObject {
     }
 
     function _requestSecret(secretPath, field, kind) {
+        if (_refuseUnlockIfBusy())
+            return
         _pendingSecret = secretPath
         _pendingField = field
         _pendingKind = kind
@@ -471,7 +701,7 @@ QtObject {
             fieldName: _pendingField,
             kind: _pendingKind
         })
-        proc.running = true
+        _startLegacyUnlock(proc)
     }
 
     function _onCopySuccess(secretPath, fieldName, kind) {
@@ -555,6 +785,8 @@ QtObject {
     // --- Secret editing (load via show -f, save via insert -f) ---
 
     function _viewSecret(secretPath) {
+        if (_refuseUnlockIfBusy())
+            return
         _pendingSecret = secretPath
         _pendingKind = "view"
         _isNewSecret = false
@@ -565,6 +797,8 @@ QtObject {
     }
 
     function _editSecret(secretPath) {
+        if (_refuseUnlockIfBusy())
+            return
         _pendingSecret = secretPath
         _pendingKind = "edit"
         _isNewSecret = false
@@ -578,7 +812,7 @@ QtObject {
         var proc = loadEditProcessComponent.createObject(root, {
             secretPath: _pendingSecret
         })
-        proc.running = true
+        _startLegacyUnlock(proc)
     }
 
     function _openEditDialog(secretPath, content) {
@@ -587,7 +821,6 @@ QtObject {
         if (!_editDialog) {
             _editDialog = editDialogComponent.createObject(root)
             _editDialog.saved.connect(function(newContent) {
-                _editDialog.saving = true
                 root._saveSecret(_editDialog.secretPath, root._normalizeText(newContent))
             })
         }
@@ -607,13 +840,16 @@ QtObject {
     }
 
     function _saveSecret(secretPath, content) {
+        if (_refuseUnlockIfBusy())
+            return
+        _editDialog.saving = true
         var proc = saveEditProcessComponent.createObject(root, {
             secretPath: secretPath,
             editContent: content,
             refreshAfter: root._isNewSecret
         })
         _isNewSecret = false
-        proc.running = true
+        _startLegacyUnlock(proc)
     }
 
     // --- Secret deletion (gopass rm -f; no passphrase: rm doesn't decrypt) ---
@@ -648,6 +884,10 @@ QtObject {
         if (!_pathDialog) {
             _pathDialog = pathDialogComponent.createObject(root)
             _pathDialog.submitted.connect(function(path) {
+                // Opening an empty editor needs no unlock when already using
+                // pinentry or the legacy cache. Saving is guarded separately.
+                if (!root._pinentryDmsAvailable && root._passphrase === "" && root._refuseUnlockIfBusy())
+                    return
                 root._pendingSecret = path
                 root._pendingField = ""
                 root._pendingKind = "add"
@@ -778,6 +1018,8 @@ QtObject {
         if (!_passphraseDialog) {
             _passphraseDialog = passphraseDialogComponent.createObject(root)
             _passphraseDialog.submitted.connect(function(value) {
+                if (root._refuseUnlockIfBusy())
+                    return
                 root._passphrase = value
                 if (root._pendingKind === "edit") {
                     root._isNewSecret = false
