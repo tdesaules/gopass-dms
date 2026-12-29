@@ -42,6 +42,10 @@ QtObject {
                             candidate: environment.GOPASS_AGE_PASSWORD })
     }
     function failedStart() { running = false } // No exited signal in Quickshell.
+    function stopWithoutExit() {
+        deferStop = false
+        running = false
+    }
     function complete(code, status, diagnostic) {
         if (diagnostic !== undefined && stderr) {
             if (stderr.text !== undefined) stderr.text = diagnostic

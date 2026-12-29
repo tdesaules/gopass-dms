@@ -22,7 +22,12 @@ function block(source, indent, opening) {
 const pinentryChanged = new Function('root', `with (root) { ${block(qml, '    ', 'on_PinentryDmsAvailableChanged: {')} }`);
 const finishUsername = new Function('proc', 'root', 'usernameProcess', 'exitCode', 'exitStatus', 'diagnostic',
     `with (proc) { ${block(usernameQml, '            ', 'function finish(')} }`);
+const requestUsernameStop = new Function('proc', `with (proc) { ${block(usernameQml, '            ', 'function requestUsernameStop(')} }`);
 const usernameStopped = new Function('proc', `with (proc) { ${block(usernameQml, '            ', 'onRunningChanged: {')} }`);
+const pollUsernameStop = new Function('usernameProcess', 'watch',
+    `with (watch) { ${block(usernameQml, '                ', 'onTriggered: {')} }`);
+const submitAddPath = new Function('pathDlg', 'pathField',
+    block(component('pathDialogComponent'), '                    ', 'onAccepted: {'));
 const usernameExited = new Function('proc', 'exitCode', 'exitStatus', 'usernameStderr',
     `with (proc) { ${usernameQml.match(/onExited: \([^\n]*\) => ([^\n]*)/)[1]} }`);
 const legacyExited = Object.fromEntries(['copy', 'loadEdit', 'saveEdit'].map(type => [type,
@@ -36,6 +41,7 @@ const failure = 'Username copy failed: could not read or decrypt the entry, or c
 const startFailure = 'Username copy failed: could not start gopass';
 const busy = 'Another gopass unlock is in progress';
 const cancelled = 'Username copy cancelled';
+const retry = 'Could not read or decrypt the entry. Enter a passphrase to retry.';
 const legacyPhrase = 'fictitious legacy credential';
 const usernamePhrase = 'fictitious username credential';
 const marker = 'unchanged synthetic clipboard';
@@ -68,6 +74,15 @@ function harness(pinentry = false) {
             let running = false;
             const proc = {
                 ...props, type, resultHandled: false, destroyed: 0, exited: signal(), runningChanged: signal(),
+                signalsSent: [],
+                stopWatch: {
+                    running: false, polls: 0,
+                    start() { this.running = true; },
+                    stop() { this.running = false; },
+                },
+                signal(number) { this.signalsSent.push(number); },
+                requestUsernameStop() { requestUsernameStop(this); },
+                pollStop() { if (this.stopWatch.running) pollUsernameStop(this, this.stopWatch); },
                 // QML clones JS objects used as initial properties. If a Process
                 // receives a request property, it is not the authoritative object.
                 ...(props.request ? { request: { ...props.request } } : {}),
@@ -251,10 +266,56 @@ test('username cache remains independent, survives ambiguous failure and purges 
     h.select();
     assert.equal(h.last.environment.GOPASS_AGE_PASSWORD, usernamePhrase);
     h.last.respond({ code: 11, stderr: 'ambiguous error' });
+    const stale = h.prompt;
     assert.equal(h.root._usernamePassphrase, usernamePhrase);
     h.root._finishDetection(detection);
     assert.equal(h.root._usernamePassphrase, '');
     assert.equal(h.root._passphrase, legacyPhrase);
+    assert.equal(stale.visible, false);
+    assert.equal(h.last.command.at(-1), 'user');
+    assert.equal(h.last.environment.GOPASS_AGE_PASSWORD, undefined);
+});
+
+test('cached read failure offers only a manual retry, with fresh lookup proof required for replacement', () => {
+    const h = harness();
+    const fresh = 'fictitious replacement credential';
+    const readError = { code: 11, stderr: 'fictitious private read detail' };
+    h.root._passphrase = legacyPhrase;
+    h.select();
+    h.prompt.submitted(usernamePhrase);
+    h.last.respond({ code: 11, stderr: empty });
+    assert.equal(h.root._usernamePassphrase, usernamePhrase);
+
+    function openRetry() {
+        h.select();
+        assert.equal(h.last.environment.GOPASS_AGE_PASSWORD, usernamePhrase);
+        h.last.respond(missing); // Establish proof only for the old attempt.
+        const launches = h.started.length;
+        h.last.respond(readError);
+        assert.equal(h.started.length, launches); // No automatic read or fallback.
+        assert.equal(h.prompt.errorText, retry);
+        assert.equal(h.root._usernamePassphrase, usernamePhrase);
+        h.prompt.submitted(fresh);
+        assert.equal(h.last.command.at(-1), 'user');
+        assert.equal(h.last.environment.GOPASS_AGE_PASSWORD, fresh);
+    }
+
+    openRetry();
+    h.last.respond({}); // Quiet first-choice success cannot inherit earlier proof.
+    assert.equal(h.root._usernamePassphrase, usernamePhrase);
+    openRetry();
+    h.prompt.cancelled();
+    h.last.respond({ code: 11, stderr: empty }); // Late proof cannot promote a cancelled input.
+    assert.equal(h.root._usernamePassphrase, usernamePhrase);
+    openRetry();
+    h.last.respond(readError);
+    assert.equal(h.root._usernamePassphrase, usernamePhrase);
+    assert.equal(h.root._usernameRequest, null); // No repeated prompt after fresh input fails.
+    openRetry();
+    h.last.respond({ code: 11, stderr: empty });
+    assert.equal(h.root._usernamePassphrase, fresh);
+    assert.equal(h.root._passphrase, legacyPhrase);
+    assert.ok(h.notices.every(message => !message.includes(readError.stderr)));
 });
 
 for (const startFailed of [false, true]) {
@@ -363,6 +424,71 @@ test('already-stopped username child does not leave a lock or affect a new same-
     assert.equal(h.root._usernamePassphrase, ''); // lookups with quiet zero alone cannot promote
     h.select();
     assert.equal(h.prompt.visible, true);
+});
+
+for (const viaWatch of [false, true]) {
+    test(`a child stopping silently after cancel is reaped ${viaWatch ? 'by the watch' : 'on the next action'}`, () => {
+        const h = harness();
+        h.select();
+        h.prompt.submitted(usernamePhrase);
+        const old = h.last;
+        h.prompt.cancelled();
+        assert.equal(old.stopRequested, true);
+        assert.equal(old.environment.GOPASS_AGE_PASSWORD, undefined);
+        old.stopWithoutSignal();
+        if (viaWatch) {
+            old.pollStop();
+            assert.equal(old.destroyed, 1);
+        }
+        h.select();
+        h.prompt.submitted(usernamePhrase);
+        const active = h.last;
+        old.respond(missing);
+        assert.equal(old.destroyed, 1);
+        assert.equal(old.stopWatch.running, false);
+        assert.equal(h.root._usernameRequest.process, active);
+        assert.deepEqual(h.notices, [cancelled]);
+    });
+}
+
+for (const escalation of [true, false]) {
+    test(`${escalation ? 'with' : 'without'} process-owned escalation, a live cancelled writer keeps exclusion until exit`, () => {
+        const h = harness();
+        h.select();
+        h.prompt.submitted(usernamePhrase);
+        const old = h.last;
+        if (!escalation) delete old.signal;
+        h.prompt.cancelled();
+        for (let i = 0; i < 9; i++) old.pollStop();
+        assert.deepEqual(old.signalsSent, []);
+        for (let i = 0; i < 11; i++) old.pollStop();
+        assert.deepEqual(old.signalsSent, escalation ? [9] : []);
+        h.select('Copy password');
+        assert.equal(h.notices.at(-1), busy);
+        assert.equal(h.root._passphraseDialog, null);
+        old.respond({ status: 1 });
+        assert.equal(old.stopWatch.running, false);
+        h.select('Copy password');
+        assert.equal(h.root._passphraseDialog.visible, true);
+    });
+}
+
+test('Add path text is retained on busy refusal and cleared only after acceptance', () => {
+    const h = harness();
+    h.select('Add new secret');
+    const dialog = h.root._pathDialog;
+    const field = { text: '  synthetic/new  ', clear() { this.text = ''; } };
+    h.select();
+    submitAddPath(dialog, field);
+    assert.equal(dialog.visible, true);
+    assert.equal(field.text, '  synthetic/new  ');
+    assert.deepEqual(h.notices, [busy]);
+    h.prompt.cancelled();
+    submitAddPath(dialog, field);
+    assert.equal(h.root._pendingSecret, 'synthetic/new');
+    assert.equal(h.root._passphraseDialog.visible, true);
+    assert.equal(dialog.visible, false);
+    assert.equal(field.text, '');
 });
 
 test('an idle cached Add editor may open; an actual save excludes username in both directions', () => {

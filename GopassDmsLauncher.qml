@@ -457,6 +457,9 @@ QtObject {
     // --- Username copy (native AKV lookup, with a separate unlock domain) ---
 
     function _refuseUnlockIfBusy(legacyBusy) {
+        var stopping = _stoppingUsernameProcess
+        if (stopping && !stopping.running)
+            stopping.finish(null, null, "")
         if (!_usernameRequest && !_stoppingUsernameProcess && !legacyBusy)
             return false
         _showToast("Another gopass unlock is in progress")
@@ -467,13 +470,16 @@ QtObject {
         if (!secretPath || _refuseUnlockIfBusy(_legacyUnlocks > 0 || (_passphraseDialog && _passphraseDialog.visible)))
             return
         var request = { path: secretPath, binary: gopassBinary, process: null, prompt: null,
-                        candidate: _usernamePassphrase, pinentry: false, lookupProven: false }
+                        candidate: _usernamePassphrase, fromCache: _usernamePassphrase !== "",
+                        pinentry: false, lookupProven: false }
         _usernameRequest = request
-        if (_pinentryDmsAvailable || request.candidate !== "") {
+        if (_pinentryDmsAvailable || request.fromCache)
             _startUsernameAttempt(request, "user")
-            return
-        }
+        else
+            _openUsernamePrompt(request)
+    }
 
+    function _openUsernamePrompt(request, error) {
         var dialog = passphraseDialogComponent.createObject(root)
         if (!dialog) {
             _endUsernameRequest(request)
@@ -498,6 +504,8 @@ QtObject {
         })
         dialog.promptText = "Decrypting username for: " + request.path
         dialog.show()
+        if (error)
+            dialog.setError(error)
     }
 
     function _dismissUsernamePrompt(request) {
@@ -523,18 +531,15 @@ QtObject {
         if (proc)
             _stoppingUsernameProcess = proc // Hold off new unlocks until the child stops.
         _endUsernameRequest(request)
-        if (proc) {
-            var wasRunning = proc.running
-            proc.running = false
-            if (!wasRunning)
-                proc.finish(null, null, "")
-        }
+        if (proc)
+            proc.requestUsernameStop()
         _showToast("Username copy cancelled")
     }
 
     function _useUsernamePinentry(request) {
         request.pinentry = true
         request.candidate = ""
+        request.fromCache = false
         request.lookupProven = false
     }
 
@@ -600,6 +605,14 @@ QtObject {
                     || diagnostic === safeWarning + "-u" + warningSuffix + "\n" + empty) {
                 cacheUnlock = true
                 message = "Username not copied: the " + request.field + " field is empty"
+            } else if (request.fromCache && !request.pinentry && !_pinentryDmsAvailable) {
+                // A failed cached read is not proof against the cache, but it
+                // must not prevent a manual attempt with a different phrase.
+                request.candidate = ""
+                request.fromCache = false
+                request.lookupProven = false
+                _openUsernamePrompt(request, "Could not read or decrypt the entry. Enter a passphrase to retry.")
+                return
             }
         } else if (exitStatus === 0 && exitCode === 0) {
             // Quiet zero alone proves neither decryption nor a clipboard write.
@@ -620,19 +633,44 @@ QtObject {
             property bool resultHandled: false
             stderr: StdioCollector { id: usernameStderr }
 
+            property Timer stopWatch: Timer {
+                interval: 100
+                repeat: true
+                property int polls: 0
+                onTriggered: {
+                    if (!usernameProcess.running) {
+                        usernameProcess.finish(null, null, "")
+                    } else if (++polls === 10 && typeof usernameProcess["signal"] === "function") {
+                        // One escalation after a grace period, only through
+                        // this Process's own signal API if available (SIGKILL).
+                        usernameProcess["signal"](9)
+                    }
+                }
+            }
+
+            function requestUsernameStop() {
+                environment = ({})
+                stopWatch.start()
+                running = false
+                if (!running)
+                    finish(null, null, "")
+            }
+
             function finish(exitCode, exitStatus, diagnostic) {
                 if (resultHandled)
                     return
                 resultHandled = true
+                stopWatch.stop()
                 environment = ({})
                 root._finishUsernameAttempt(usernameProcess, exitCode, exitStatus, diagnostic)
                 destroy()
             }
 
             onExited: (exitCode, exitStatus) => finish(exitCode, exitStatus, usernameStderr.text)
-            // Quickshell emits runningChanged, but not exited, on FailedToStart.
+            // FailedToStart emits runningChanged only. A cancelled child is
+            // also reconciled by the watch even if no terminal signal arrives.
             onRunningChanged: {
-                if (!running)
+                if (!running && !stopWatch.running)
                     finish(null, null, "")
             }
         }
@@ -1608,7 +1646,8 @@ QtObject {
                     onAccepted: {
                         if (pathField.text.trim().length > 0) {
                             pathDlg.submitted(pathField.text.trim())
-                            pathField.clear()
+                            if (!pathDlg.visible)
+                                pathField.clear()
                         }
                     }
                     Keys.onEscapePressed: {

@@ -15,12 +15,14 @@ Item {
         readonly property string binary: "inert-gopass"
         readonly property string path: "-fictional:entry"
         readonly property string usernameInput: "fictional username candidate"
+        readonly property string retryInput: "fictional replacement candidate"
         readonly property string legacyInput: "fictional legacy candidate"
         readonly property string absent: "key not found in entry"
         readonly property string empty: "empty secret. see https://go.gopass.pw/faq#empty-secret"
         readonly property string busy: "Another gopass unlock is in progress"
         readonly property string missing: "No username found: neither user nor username is present"
         readonly property string failure: "Username copy failed: could not read or decrypt the entry, or copy was cancelled"
+        readonly property string retryMessage: "Could not read or decrypt the entry. Enter a passphrase to retry."
 
         function init() {
             Probe.starts = []; Probe.prompts = []; ToastService.messages = []
@@ -192,7 +194,13 @@ Item {
             active.close()
             verify(!active.visible)
             verify(old.running, "The mock must keep the stopping child alive until its result")
+            compare(old.environment.GOPASS_AGE_PASSWORD, undefined)
             refuse("Copy password")
+            // No process-owned signal API on this mock. The grace period
+            // must not release exclusion while the old writer reports live.
+            wait(1200)
+            verify(old.running)
+            refuse("Copy username")
             old.complete(11, 0, absent)
             compare(Probe.starts.length, 1) // Cancelled child must not start a fallback.
             menu("Copy username")
@@ -203,6 +211,92 @@ Item {
             menu("Copy password")
             submit(legacyInput)
             compare(last().candidate, legacyInput)
+        }
+
+        function test_cancelled_child_stops_without_exit_data() {
+            return [{tag: "watch", viaWatch: true}, {tag: "next activation", viaWatch: false}]
+        }
+        function test_cancelled_child_stops_without_exit(data) {
+            menu("Copy username")
+            var oldPrompt = submit(usernameInput)
+            var old = lookup("user", usernameInput)
+            old.deferStop = true
+            oldPrompt.close()
+            verify(old.running)
+            compare(old.environment.GOPASS_AGE_PASSWORD, undefined)
+            refuse("Copy username")
+            old.stopWithoutExit()
+            verify(!old.running)
+            if (data.viaWatch)
+                tryCompare(root, "_stoppingUsernameProcess", null, 750)
+            menu("Copy username")
+            var replacement = submit(retryInput)
+            if (!data.viaWatch)
+                old.complete(11, 0, absent) // Late callback before deferred QObject destruction.
+            verify(replacement.visible)
+            compare(Probe.starts.length, 2)
+            lookup("user", retryInput).complete(0, 0)
+            compare(root._usernamePassphrase, "")
+        }
+
+        function startCachedRetry() {
+            menu("Copy username")
+            lookup("user", usernameInput).complete(11, 0, absent)
+            var launches = Probe.starts.length
+            var notices = ToastService.messages.length
+            lookup("username", usernameInput).complete(11, 0, "fictional private read detail")
+            compare(Probe.starts.length, launches)
+            compare(ToastService.messages.length, notices)
+            compare(prompt().errorText, retryMessage)
+            compare(root._usernamePassphrase, usernameInput)
+            return submit(retryInput)
+        }
+        function test_cached_failure_requires_fresh_manual_proof() {
+            menu("Copy username")
+            submit(usernameInput)
+            lookup("user", usernameInput).complete(11, 0, empty)
+            compare(root._usernamePassphrase, usernameInput)
+
+            var cancelled = startCachedRetry()
+            var late = lookup("user", retryInput)
+            cancelled.close()
+            late.complete(11, 0, empty)
+            compare(root._usernamePassphrase, usernameInput)
+
+            startCachedRetry()
+            lookup("user", retryInput).complete(0, 0)
+            compare(root._usernamePassphrase, usernameInput)
+
+            startCachedRetry()
+            lookup("user", retryInput).complete(11, 0, "fictional private read detail")
+            compare(root._usernamePassphrase, usernameInput)
+            compare(root._usernameRequest, null)
+            compare(ToastService.messages.slice(-1), [failure])
+
+            startCachedRetry()
+            lookup("user", retryInput).complete(11, 0, empty)
+            compare(root._usernamePassphrase, retryInput)
+            compare(root._passphrase, "")
+        }
+
+        function test_add_path_survives_busy_refusal() {
+            menu("Add new secret")
+            var dialog = root._pathDialog
+            dialog.requestActivate()
+            tryVerify(() => dialog.activeFocusItem && dialog.activeFocusItem.leftIconName === "folder")
+            var field = dialog.activeFocusItem
+            field.text = "  fictional/typed-path  "
+            menu("Copy username")
+            field.accepted()
+            verify(dialog.visible)
+            compare(field.text, "  fictional/typed-path  ")
+            compare(ToastService.messages, [busy])
+            prompt().close()
+            field.accepted()
+            verify(!dialog.visible)
+            compare(field.text, "")
+            compare(root._pendingSecret, "fictional/typed-path")
+            compare(root._passphraseDialog.visible, true)
         }
 
         function test_confirmed_cache_does_not_transfer_to_legacy() {
