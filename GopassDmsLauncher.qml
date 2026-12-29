@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import Quickshell
 import Quickshell.Io
 import qs.Common
@@ -1341,7 +1342,11 @@ QtObject {
             function show() {
                 editor._updating = true
                 editor.text = root._colorizeDigits(editDlg.originalContent)
+                editor.cursorPosition = 0
+                editor.deselect()
                 editor._updating = false
+                flick.cancelFlick()
+                flick.contentY = flick.originY
                 saving = false
                 visible = true
                 Qt.callLater(function() { editor.forceActiveFocus() })
@@ -1382,9 +1387,46 @@ QtObject {
                 anchors.right: parent.right
                 anchors.bottom: buttonsRow.top
                 anchors.margins: Theme.spacingL
+                // Keep the text width stable as overflow appears or disappears.
+                anchors.leftMargin: Theme.spacingL + editorScroll.width + Theme.spacingS
                 clip: true
                 flickableDirection: Flickable.VerticalFlick
-                contentHeight: Math.max(editor.implicitHeight, flick.height)
+                boundsBehavior: Flickable.StopAtBounds
+                contentHeight: Math.max(editor.implicitHeight, height)
+
+                QQC.ScrollBar.vertical: QQC.ScrollBar {
+                    id: editorScroll
+                    parent: flick.parent
+                    anchors.top: flick.top
+                    anchors.bottom: flick.bottom
+                    anchors.right: flick.left
+                    anchors.rightMargin: Theme.spacingS
+                    width: Theme.spacingM
+                    interactive: true
+                    focusPolicy: Qt.NoFocus
+                    policy: editor.implicitHeight > flick.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+                }
+
+                function setScrollY(y) {
+                    var bounded = Math.max(originY, Math.min(originY + contentHeight - height, y))
+                    if (contentY !== bounded) {
+                        cancelFlick()
+                        contentY = bounded
+                    }
+                }
+
+                function ensureCaretVisible() {
+                    if (!editDlg.visible || !editor.activeFocus || height <= 0)
+                        return
+                    var caret = editor.cursorRectangle
+                    if (caret.y < contentY)
+                        setScrollY(caret.y)
+                    else if (caret.y + caret.height > contentY + height)
+                        setScrollY(caret.y + caret.height - height)
+                }
+
+                onContentHeightChanged: setScrollY(contentY)
+                onHeightChanged: setScrollY(contentY)
 
                 TextEdit {
                     id: editor
@@ -1410,6 +1452,11 @@ QtObject {
                         text = html
                         cursorPosition = Math.min(cur, length)
                         _updating = false
+                        Qt.callLater(flick.ensureCaretVisible)
+                    }
+                    onCursorRectangleChanged: {
+                        if (!_updating)
+                            Qt.callLater(flick.ensureCaretVisible)
                     }
                     Keys.onPressed: event => {
                         if (!editDlg.saving && (event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
