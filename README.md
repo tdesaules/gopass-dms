@@ -187,6 +187,11 @@ editor window. Edit, then **Save** (button or `Ctrl+Enter`) or **Cancel**
 (button or `Esc`). Saving commits and pushes to the git remote if `core.autopush`
 is enabled.
 
+The shared Add/Edit editor displays a left scrollbar only when content overflows;
+it updates as text or window size changes. Scroll with the wheel or drag the
+thumb. The editor keeps the caret visible and preserves text wrapping. The
+read-only View window is unchanged.
+
 ## Configuration
 
 Available in **Settings → Plugins → GoPass DMS**:
@@ -265,7 +270,7 @@ dms ipc call plugins list
 journalctl --user -u dms.service -f
 ```
 
-### Synthetic username tests
+### Synthetic tests
 
 From the repository root, with Node.js, Python 3, Qt 6 Quick Controls and Qt
 Quick Test installed:
@@ -273,13 +278,14 @@ Quick Test installed:
 ```sh
 node --test tests/copy-username.test.cjs
 python3 tests/run-username-qt.py /path/to/qmltestrunner
+python3 tests/run-editor-scroll.py /path/to/qmltestrunner
 ```
 
-The second command requires an actual Qt Quick Test runner; omit the path if
+The Python commands require an actual Qt Quick Test runner; omit the path if
 `qmltestrunner` is on `PATH`. The offscreen Qt tests use real QML objects with
-inert DMS and process mocks; the Node tests also use doubles. They use no real
-vault or clipboard and do not qualify live DMS, gopass, native AKV parsing or
-pinentry behavior.
+substitute DMS windows and process mocks; editor paste is simulated. The Node
+tests also use doubles. They use no real vault or clipboard and do not qualify
+live DMS, gopass, native AKV parsing, pinentry, native paste or real save/reload.
 
 ### Notes
 

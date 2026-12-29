@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [2.3.0] - Unreleased
 
+### Added
+
+- The shared Add/Edit editor displays a left scrollbar dynamically on overflow,
+  with wheel and drag navigation, caret tracking and preserved wrapping. The
+  read-only View window is unchanged.
+
 ### Changed
 
 - **Copy username** tries the exact native AKV `user` field first and falls back
